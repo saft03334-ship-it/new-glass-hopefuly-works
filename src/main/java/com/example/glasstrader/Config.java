@@ -16,12 +16,14 @@ public class Config {
     public int emeraldStacks = 7;
     /** Only trades that give this item are used. */
     public String tradeItem = "minecraft:glass";
-    /** Ticks to wait after each trade so the server can sync. */
-    public int tradeDelayTicks = 3;
     /** Ticks before the same villager is traded with again (1200 = 60 s). */
     public int revisitTicks = 1200;
-    /** Inventory clicks sent per tick while moving items. */
-    public int clicksPerTick = 2;
+    /** Inventory clicks sent per tick while moving items in/out of chests. */
+    public int clicksPerTick = 6;
+    /** Max "select trade + shift-click result" rounds per tick inside a villager GUI. */
+    public int tradesPerTick = 8;
+    /** Also turn the camera toward the target (not needed by vanilla servers, only cosmetic). */
+    public boolean faceTarget = false;
 
     public int[] inputChest;   // {x, y, z} or null
     public int[] outputChest;  // {x, y, z} or null
