@@ -22,8 +22,8 @@ public class Config {
     public int clicksPerTick = 6;
     /** Max "select trade + shift-click result" rounds per tick inside a villager GUI. */
     public int tradesPerTick = 8;
-    /** Also turn the camera toward the target (not needed by vanilla servers, only cosmetic). */
-    public boolean faceTarget = false;
+    /** Refill from the input chest when you hold fewer emeralds than this. It then keeps going until emeraldStacks * 64. */
+    public int refillBelow = 64;
 
     public int[] inputChest;   // {x, y, z} or null
     public int[] outputChest;  // {x, y, z} or null
