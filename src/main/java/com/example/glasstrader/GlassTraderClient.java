@@ -34,13 +34,16 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Never moves the player (the water does that). While switched on it:
  *  - right-clicks the input chest and takes N stacks of emeralds when it's in reach and you're low,
- *  - trades with every villager in reach that sells glass for emeralds,
+ *  - right-clicks every villager in reach that sells glass for emeralds, in order along your direction
+ *    of travel (the ones you are about to leave behind first), and trades as fast as possible,
  *  - right-clicks the output chest and dumps all glass when it's in reach.
  */
 public class GlassTraderClient implements ClientModInitializer {
@@ -49,11 +52,13 @@ public class GlassTraderClient implements ClientModInitializer {
 
     private static final int SCREEN_TIMEOUT = 40;
     private static final int MAX_FAILS = 5;
-    private static final int CHEST_COOLDOWN = 100;   // ticks before the same chest is opened again
+    private static final int CHEST_COOLDOWN = 40;    // ticks before the same chest is opened again
+    private static final int SYNC_WAIT = 10;         // ticks to wait for a GUI's contents to arrive
 
     private final Deque<Runnable> clicks = new ArrayDeque<>();
     private final List<VillagerEntity> villagers = new ArrayList<>();
     private final Map<Integer, Integer> lastSeen = new HashMap<>();
+    private final Set<Integer> notGlass = new HashSet<>();   // villagers that never sell the wanted item
 
     private Config cfg;
     private KeyBinding openKey;
@@ -62,9 +67,13 @@ public class GlassTraderClient implements ClientModInitializer {
     private boolean enabled;
     private Phase phase = Phase.IDLE;
     private int timer, wait, now, vIdx, tradeIdx, stuck, fails, inputReadyAt, outputReadyAt;
-    private boolean aimed;
     private BlockPos chestPos;
     private boolean chestIsInput;
+    private VillagerEntity curVillager;
+
+    // smoothed horizontal direction the player is travelling in (used to order villagers)
+    private double dirX, dirZ, prevX, prevZ;
+    private boolean havePrev;
 
     // ------------------------------------------------------------------ setup / GUI access
 
@@ -85,13 +94,18 @@ public class GlassTraderClient implements ClientModInitializer {
         MinecraftClient mc = MinecraftClient.getInstance();
         clicks.clear();
         phase = Phase.IDLE;
-        aimed = false;
         wait = 0;
         fails = 0;
+        stuck = 0;
+        curVillager = null;
         if (on) {
             inputReadyAt = 0;
             outputReadyAt = 0;
             lastSeen.clear();
+            notGlass.clear();
+            havePrev = false;
+            dirX = 0;
+            dirZ = 0;
         } else if (mc.player != null && mc.player.currentScreenHandler != mc.player.playerScreenHandler) {
             mc.player.closeHandledScreen();
         }
@@ -121,6 +135,7 @@ public class GlassTraderClient implements ClientModInitializer {
             return;
         }
         now++;
+        trackMotion(p);
         if (wait > 0) {
             wait--;
             return;
@@ -129,76 +144,18 @@ public class GlassTraderClient implements ClientModInitializer {
 
         switch (phase) {
             case IDLE -> idle(mc, p);
-            case OPEN_CHEST -> {
-                if (mc.currentScreen != null) return;
-                if (!p.canInteractWithBlockAt(chestPos, 0.0)) {   // drifted out of reach, try again later
-                    go(Phase.IDLE);
-                    return;
-                }
-                if (!aim(p, Vec3d.ofCenter(chestPos))) return;
-                BlockHitResult hit = new BlockHitResult(Vec3d.ofCenter(chestPos), Direction.UP, chestPos, false);
-                mc.interactionManager.interactBlock(p, Hand.MAIN_HAND, hit);
-                go(Phase.WAIT_CHEST);
-            }
-            case WAIT_CHEST -> {
-                if (p.currentScreenHandler instanceof GenericContainerScreenHandler h) {
-                    fails = 0;
-                    if (chestIsInput) queueTakeEmeralds(mc, p, h);
-                    else queueDeposit(mc, p, h);
-                    go(Phase.CHEST_CLICKS);
-                } else if (timer > SCREEN_TIMEOUT) {
-                    p.closeHandledScreen();
-                    if (++fails >= MAX_FAILS) {
-                        disable(p, "the chest would not open (too many failures)");
-                        return;
-                    }
-                    wait = 20;
-                    go(Phase.IDLE);
-                }
-            }
+            case OPEN_CHEST -> openChest(mc, p);
+            case WAIT_CHEST -> waitChest(mc, p);
             case CHEST_CLICKS -> {
                 runClicks();
                 if (clicks.isEmpty()) {
                     p.closeHandledScreen();
-                    wait = 3;
+                    wait = 1;
                     go(Phase.IDLE);
                 }
             }
-            case TRADE_NEXT -> {
-                if (mc.currentScreen != null) return;
-                if (vIdx >= villagers.size() || count(p, Items.EMERALD) == 0) {
-                    go(Phase.IDLE);
-                    return;
-                }
-                VillagerEntity v = villagers.get(vIdx);
-                if (!v.isAlive() || !p.canInteractWithEntity(v, 0.0)) {
-                    vIdx++;
-                    return;
-                }
-                if (!aim(p, v.getEntityPos().add(0, v.getHeight() * 0.6, 0))) return;
-                vIdx++;
-                lastSeen.put(v.getId(), now);
-                mc.interactionManager.interactEntity(p, v, Hand.MAIN_HAND);
-                go(Phase.WAIT_TRADE);
-            }
-            case WAIT_TRADE -> {
-                if (p.currentScreenHandler instanceof MerchantScreenHandler m) {
-                    int idx = findGlassOffer(m.getRecipes());
-                    if (idx < 0) {
-                        p.closeHandledScreen();   // not a glass villager, or sold out
-                        wait = 2;
-                        go(Phase.TRADE_NEXT);
-                    } else {
-                        tradeIdx = idx;
-                        stuck = 0;
-                        go(Phase.TRADING);
-                    }
-                } else if (timer > SCREEN_TIMEOUT) {
-                    p.closeHandledScreen();
-                    wait = 2;
-                    go(Phase.TRADE_NEXT);
-                }
-            }
+            case TRADE_NEXT -> tradeNext(mc, p);
+            case WAIT_TRADE -> waitTrade(mc, p);
             case TRADING -> doTrading(mc, p);
         }
     }
@@ -206,6 +163,20 @@ public class GlassTraderClient implements ClientModInitializer {
     private void go(Phase next) {
         phase = next;
         timer = 0;
+    }
+
+    private void trackMotion(ClientPlayerEntity p) {
+        double x = p.getX(), z = p.getZ();
+        if (havePrev) {
+            double dx = x - prevX, dz = z - prevZ;
+            if (dx * dx + dz * dz > 1e-6) {
+                dirX = dirX * 0.7 + dx * 0.3;
+                dirZ = dirZ * 0.7 + dz * 0.3;
+            }
+        }
+        prevX = x;
+        prevZ = z;
+        havePrev = true;
     }
 
     /** Decide what to do next: refill emeralds, empty glass, or trade with villagers in reach. */
@@ -230,97 +201,91 @@ public class GlassTraderClient implements ClientModInitializer {
         if (count(p, Items.EMERALD) > 0 && hasRoom(p)) {
             List<VillagerEntity> near = mc.world.getEntitiesByClass(VillagerEntity.class,
                 p.getBoundingBox().expand(8.0),
-                v -> v.isAlive() && !v.isBaby() && p.canInteractWithEntity(v, 0.0)
+                v -> v.isAlive() && !v.isBaby() && !notGlass.contains(v.getId())
+                    && p.canInteractWithEntity(v, 0.0)
                     && now - lastSeen.getOrDefault(v.getId(), -1_000_000) >= cfg.revisitTicks);
             if (!near.isEmpty()) {
+                sortInOrder(p, near);
                 villagers.clear();
                 villagers.addAll(near);
-                villagers.sort(Comparator.comparingInt(VillagerEntity::getId));
                 vIdx = 0;
-                aimed = false;
                 go(Phase.TRADE_NEXT);
+                tradeNext(mc, p);   // start immediately, no wasted tick
             }
         }
     }
+
+    /**
+     * Villagers are clicked in order along the direction you are travelling: the one furthest behind
+     * (about to leave reach) first, the one furthest ahead last. If you are standing still, nearest first.
+     */
+    private void sortInOrder(ClientPlayerEntity p, List<VillagerEntity> list) {
+        double len = Math.sqrt(dirX * dirX + dirZ * dirZ);
+        if (len > 1e-4) {
+            final double fx = dirX / len, fz = dirZ / len;
+            final double px = p.getX(), pz = p.getZ();
+            list.sort(Comparator.comparingDouble(v -> (v.getX() - px) * fx + (v.getZ() - pz) * fz));
+        } else {
+            list.sort(Comparator.comparingDouble(v -> v.squaredDistanceTo(p)));
+        }
+    }
+
+    // ------------------------------------------------------------------ chests
 
     private void startChest(BlockPos pos, boolean input) {
         chestPos = pos;
         chestIsInput = input;
-        aimed = false;
         go(Phase.OPEN_CHEST);
     }
 
-    /** Turns the camera toward a point. Returns true once it has been aimed for 2 ticks. */
-    private boolean aim(ClientPlayerEntity p, Vec3d target) {
-        Vec3d e = p.getEyePos();
-        double dx = target.x - e.x, dy = target.y - e.y, dz = target.z - e.z;
-        double h = Math.sqrt(dx * dx + dz * dz);
-        p.setYaw((float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0));
-        p.setPitch((float) -Math.toDegrees(Math.atan2(dy, h)));
-        if (!aimed) {
-            aimed = true;
-            wait = 2;      // let the rotation reach the server before clicking
-            return false;
+    /** Right-clicks the chest on the face that points at the player. No aiming delay needed. */
+    private void openChest(MinecraftClient mc, ClientPlayerEntity p) {
+        if (mc.currentScreen != null) return;
+        if (!p.canInteractWithBlockAt(chestPos, 0.0)) {   // drifted out of reach, try again later
+            go(Phase.IDLE);
+            return;
         }
-        aimed = false;
-        return true;
+        Vec3d c = Vec3d.ofCenter(chestPos);
+        Vec3d d = p.getEyePos().subtract(c);
+        double ax = Math.abs(d.x), ay = Math.abs(d.y), az = Math.abs(d.z);
+        Direction side;
+        if (ay >= ax && ay >= az) side = d.y > 0 ? Direction.UP : Direction.DOWN;
+        else if (ax >= az)        side = d.x > 0 ? Direction.EAST : Direction.WEST;
+        else                      side = d.z > 0 ? Direction.SOUTH : Direction.NORTH;
+        Vec3d hitPos = c.add(side.getOffsetX() * 0.5, side.getOffsetY() * 0.5, side.getOffsetZ() * 0.5);
+
+        if (cfg.faceTarget) lookAt(p, c);
+        mc.interactionManager.interactBlock(p, Hand.MAIN_HAND,
+            new BlockHitResult(hitPos, side, chestPos, false));
+        go(Phase.WAIT_CHEST);
     }
 
-    // ------------------------------------------------------------------ trading
-
-    private void doTrading(MinecraftClient mc, ClientPlayerEntity p) {
-        if (!(p.currentScreenHandler instanceof MerchantScreenHandler m)) {
-            wait = 2;
-            go(Phase.TRADE_NEXT);
-            return;
-        }
-        TradeOfferList offers = m.getRecipes();
-        if (tradeIdx >= offers.size() || !hasRoom(p)) {
-            p.closeHandledScreen();
-            wait = 2;
-            go(hasRoom(p) ? Phase.TRADE_NEXT : Phase.IDLE);
-            return;
-        }
-        TradeOffer o = offers.get(tradeIdx);
-        if (o.isDisabled() || count(p, Items.EMERALD) < o.getDisplayedFirstBuyItem().getCount()) {
-            p.closeHandledScreen();
-            wait = 2;
-            go(Phase.TRADE_NEXT);
-            return;
-        }
-
-        if (m.getSlot(2).hasStack()) {
-            mc.interactionManager.clickSlot(m.syncId, 2, 0, SlotActionType.QUICK_MOVE, p);
-            stuck = 0;
-            wait = Math.max(1, cfg.tradeDelayTicks);
-        } else {
-            m.setRecipeIndex(tradeIdx);
-            m.switchTo(tradeIdx);
-            mc.getNetworkHandler().sendPacket(new SelectMerchantTradeC2SPacket(tradeIdx));
-            wait = 1;
-            if (++stuck > 15) {
-                p.closeHandledScreen();
-                wait = 2;
-                go(Phase.TRADE_NEXT);
+    private void waitChest(MinecraftClient mc, ClientPlayerEntity p) {
+        if (p.currentScreenHandler instanceof GenericContainerScreenHandler h) {
+            if (clicks.isEmpty()) {
+                if (chestIsInput) queueTakeEmeralds(mc, p, h);
+                else queueDeposit(mc, p, h);
             }
+            if (clicks.isEmpty()) {
+                // The slot contents may not have arrived yet - look again for a few ticks before giving up.
+                if (timer < SYNC_WAIT) return;
+                p.closeHandledScreen();
+                wait = 1;
+                go(Phase.IDLE);
+                return;
+            }
+            fails = 0;
+            go(Phase.CHEST_CLICKS);
+        } else if (timer > SCREEN_TIMEOUT) {
+            p.closeHandledScreen();
+            if (++fails >= MAX_FAILS) {
+                disable(p, "the chest would not open (too many failures)");
+                return;
+            }
+            wait = 10;
+            go(Phase.IDLE);
         }
     }
-
-    /** First usable offer: emeralds only -> configured item, not sold out. */
-    private int findGlassOffer(TradeOfferList offers) {
-        Item want = glass();
-        for (int i = 0; i < offers.size(); i++) {
-            TradeOffer o = offers.get(i);
-            if (o.isDisabled()) continue;
-            if (!o.getSellItem().isOf(want)) continue;
-            if (!o.getDisplayedFirstBuyItem().isOf(Items.EMERALD)) continue;
-            if (!o.getDisplayedSecondBuyItem().isEmpty()) continue;
-            return i;
-        }
-        return -1;
-    }
-
-    // ------------------------------------------------------------------ chests
 
     /** Takes up to cfg.emeraldStacks whole stacks of emeralds. */
     private void queueTakeEmeralds(MinecraftClient mc, ClientPlayerEntity p, GenericContainerScreenHandler h) {
@@ -357,7 +322,115 @@ public class GlassTraderClient implements ClientModInitializer {
         }
     }
 
+    // ------------------------------------------------------------------ villagers / trading
+
+    /** Right-clicks the next villager in the list. Called straight after the previous GUI closes. */
+    private void tradeNext(MinecraftClient mc, ClientPlayerEntity p) {
+        if (mc.currentScreen != null) return;
+        while (vIdx < villagers.size()) {
+            VillagerEntity v = villagers.get(vIdx++);
+            if (!v.isAlive() || !p.canInteractWithEntity(v, 0.0)) continue;   // left reach, picked up next pass
+            if (count(p, Items.EMERALD) == 0 || !hasRoom(p)) break;
+
+            if (cfg.faceTarget) lookAt(p, v.getEntityPos().add(0, v.getHeight() * 0.6, 0));
+            lastSeen.put(v.getId(), now);
+            curVillager = v;
+            mc.interactionManager.interactEntity(p, v, Hand.MAIN_HAND);
+            go(Phase.WAIT_TRADE);
+            return;
+        }
+        go(Phase.IDLE);
+    }
+
+    private void waitTrade(MinecraftClient mc, ClientPlayerEntity p) {
+        if (p.currentScreenHandler instanceof MerchantScreenHandler m) {
+            TradeOfferList offers = m.getRecipes();
+            if (offers.isEmpty() && timer < 6) return;   // offer list packet not here yet
+
+            int idx = findGlassOffer(offers, false);
+            if (idx < 0) {
+                // either not a glass seller at all (remember that) or just sold out for now
+                if (curVillager != null && findGlassOffer(offers, true) < 0) notGlass.add(curVillager.getId());
+                finishVillager(mc, p);
+                return;
+            }
+            tradeIdx = idx;
+            stuck = 0;
+            go(Phase.TRADING);
+            doTrading(mc, p);    // trade in the very same tick the GUI opened
+        } else if (timer > SCREEN_TIMEOUT) {
+            finishVillager(mc, p);
+        }
+    }
+
+    /**
+     * Select the trade and shift-click the result, over and over inside one tick.
+     * One shift-click on the result already repeats the trade until the input slot runs dry.
+     */
+    private void doTrading(MinecraftClient mc, ClientPlayerEntity p) {
+        if (!(p.currentScreenHandler instanceof MerchantScreenHandler m)) {
+            go(Phase.TRADE_NEXT);
+            tradeNext(mc, p);
+            return;
+        }
+        int rounds = Math.max(1, cfg.tradesPerTick);
+        for (int n = 0; n < rounds; n++) {
+            if (!hasRoom(p)) {
+                finishVillager(mc, p);
+                return;
+            }
+            if (!m.getSlot(2).hasStack()) {
+                TradeOfferList offers = m.getRecipes();
+                if (tradeIdx >= offers.size() || offers.get(tradeIdx).isDisabled()) {
+                    finishVillager(mc, p);
+                    return;
+                }
+                m.setRecipeIndex(tradeIdx);
+                m.switchTo(tradeIdx);
+                mc.getNetworkHandler().sendPacket(new SelectMerchantTradeC2SPacket(tradeIdx));
+                if (!m.getSlot(2).hasStack()) {
+                    if (n == 0 && ++stuck <= 3) return;   // give the client a tick to fill the slot
+                    finishVillager(mc, p);                // out of emeralds / sold out
+                    return;
+                }
+            }
+            stuck = 0;
+            mc.interactionManager.clickSlot(m.syncId, 2, 0, SlotActionType.QUICK_MOVE, p);
+        }
+        // hit the per-tick cap: carry on next tick (phase stays TRADING)
+    }
+
+    /** Close the villager GUI and go straight on to the next villager in the same tick. */
+    private void finishVillager(MinecraftClient mc, ClientPlayerEntity p) {
+        p.closeHandledScreen();
+        go(Phase.TRADE_NEXT);
+        tradeNext(mc, p);
+    }
+
+    /** First usable offer: emeralds only -> configured item. */
+    private int findGlassOffer(TradeOfferList offers, boolean includeDisabled) {
+        Item want = glass();
+        for (int i = 0; i < offers.size(); i++) {
+            TradeOffer o = offers.get(i);
+            if (!includeDisabled && o.isDisabled()) continue;
+            if (!o.getSellItem().isOf(want)) continue;
+            if (!o.getDisplayedFirstBuyItem().isOf(Items.EMERALD)) continue;
+            if (!o.getDisplayedSecondBuyItem().isEmpty()) continue;
+            return i;
+        }
+        return -1;
+    }
+
     // ------------------------------------------------------------------ helpers
+
+    /** Cosmetic only: vanilla servers don't need the camera to face the target. */
+    private void lookAt(ClientPlayerEntity p, Vec3d target) {
+        Vec3d e = p.getEyePos();
+        double dx = target.x - e.x, dy = target.y - e.y, dz = target.z - e.z;
+        double h = Math.sqrt(dx * dx + dz * dz);
+        p.setYaw((float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0));
+        p.setPitch((float) -Math.toDegrees(Math.atan2(dy, h)));
+    }
 
     private Item glass() {
         Identifier id = Identifier.tryParse(cfg.tradeItem);
