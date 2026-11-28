@@ -55,7 +55,7 @@ public class GlassTraderClient implements ClientModInitializer {
     private static final int MAX_FAILS = 5;
     private static final int CHEST_COOLDOWN = 40;    // ticks before the same chest is opened again
     private static final int CHEST_RETRY = 100;      // ticks to back off after a chest gave no progress
-    private static final double REACH_SLACK = 0.5;   // server allows ~1.0 extra, so be a bit generous
+    private static final double VILLAGER_REACH = 3.9;   // server allows 3.0 + 1.0 from your eyes to the villager's hitbox
     private static final int SYNC_WAIT = 10;         // ticks to wait for a GUI's contents to arrive
 
     private final Deque<Runnable> clicks = new ArrayDeque<>();
@@ -117,28 +117,6 @@ public class GlassTraderClient implements ClientModInitializer {
         if (mc.player != null) mc.player.sendMessage(Text.literal("[GlassTrader] " + (on ? "ON" : "OFF")), false);
     }
 
-    /** Live line shown above the hotbar so you can see what is (not) happening. */
-    private String status(MinecraftClient mc, ClientPlayerEntity p) {
-        List<VillagerEntity> all = mc.world.getEntitiesByClass(VillagerEntity.class,
-            p.getBoundingBox().expand(8.0), VillagerEntity::isAlive);
-        int reach = 0, ready = 0;
-        for (VillagerEntity v : all) {
-            if (!inReach(p, v)) continue;
-            reach++;
-            if (!v.isBaby() && !notGlass.contains(v.getId())
-                && now - lastSeen.getOrDefault(v.getId(), -1_000_000) >= cfg.revisitTicks) ready++;
-        }
-        return "[GT] " + phase
-            + " | screen " + (mc.currentScreen == null ? "none" : mc.currentScreen.getClass().getSimpleName())
-            + " | emeralds " + count(p, Items.EMERALD) + " | room " + hasRoom(p)
-            + " | input " + reachText(p, cfg.input()) + " | output " + reachText(p, cfg.output())
-            + " | villagers " + all.size() + " near, " + reach + " in reach, " + ready + " ready";
-    }
-
-    private String reachText(ClientPlayerEntity p, BlockPos pos) {
-        return pos == null ? "NOT SET" : p.canInteractWithBlockAt(pos, 0.0) ? "in reach" : "too far";
-    }
-
     private void disable(ClientPlayerEntity p, String reason) {
         setEnabled(false);
         if (p != null) p.sendMessage(Text.literal("[GlassTrader] Turned off: " + reason), false);
@@ -163,7 +141,6 @@ public class GlassTraderClient implements ClientModInitializer {
         }
         now++;
         trackMotion(p);
-        if (cfg.statusBar && now % 10 == 0) p.sendMessage(Text.literal(status(mc, p)), true);
         if (wait > 0) {
             wait--;
             return;
@@ -486,7 +463,7 @@ public class GlassTraderClient implements ClientModInitializer {
         double dx = Math.max(Math.max(b.minX - e.x, 0), e.x - b.maxX);
         double dy = Math.max(Math.max(b.minY - e.y, 0), e.y - b.maxY);
         double dz = Math.max(Math.max(b.minZ - e.z, 0), e.z - b.maxZ);
-        double r = cfg.villagerReach;
+        double r = VILLAGER_REACH;
         return dx * dx + dy * dy + dz * dz <= r * r;
     }
 
