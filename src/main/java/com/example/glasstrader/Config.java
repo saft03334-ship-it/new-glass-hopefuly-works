@@ -25,11 +25,6 @@ public class Config {
     /** Refill from the input chest when you hold fewer emeralds than this. It then keeps going until emeraldStacks * 64. */
     public int refillBelow = 64;
 
-    /** How far (blocks, eyes to villager hitbox) a villager can be and still get right-clicked. */
-    public double villagerReach = 3.9;
-    /** Show a live status line above the hotbar while the trader is on. */
-    public boolean statusBar = true;
-
     public int[] inputChest;   // {x, y, z} or null
     public int[] outputChest;  // {x, y, z} or null
 
